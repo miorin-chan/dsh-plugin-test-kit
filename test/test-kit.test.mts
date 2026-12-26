@@ -1,0 +1,366 @@
+import assert from 'node:assert/strict'
+import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { test } from 'node:test'
+import { fileURLToPath } from 'node:url'
+import {
+  DSH_LOCALES,
+  assertEightLocaleParity,
+  createMemoryStorage,
+  createObservableSource,
+  createTestConfigForm,
+  createTestContext,
+  createTestSlotRegistry,
+  extractPlaceholders,
+  installDomEnvironment,
+  loadClientBundle,
+  validateEightLocaleParity,
+} from '../dist/index.js'
+
+const PKG_ROOT = fileURLToPath(new URL('..', import.meta.url))
+
+async function withTempBundle<T>(code: string, fn: (bundlePath: string) => T | Promise<T>): Promise<T> {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-test-kit-bundle-'))
+  const bundlePath = join(dir, 'client.js')
+  try {
+    await writeFile(bundlePath, code, 'utf8')
+    return await fn(bundlePath)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+}
+
+function makeEightLocaleTable(value: string | ((locale: string) => string)): Record<string, Record<string, string>> {
+  return Object.fromEntries(DSH_LOCALES.map(locale => [
+    locale,
+    { greeting: typeof value === 'function' ? value(locale) : value },
+  ]))
+}
+
+test('loadClientBundle loads classic scripts repeatedly without leaving window globals behind', async () => {
+  const prevDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'window')
+  await withTempBundle(`
+    window.__ModuleLoader__.load({
+      id: '@miorin/example-plugin',
+      factory(require) {
+        const react = require('react');
+        const runtime = require('react/jsx-runtime');
+        const primitives = require('@deepseek-ai/dsh-client-ui-primitives');
+        let loads = (globalThis.__testKitLoadCount || 0) + 1;
+        globalThis.__testKitLoadCount = loads;
+        return {
+          inject: ['locale', 'slots'],
+          loads,
+          hasReact: typeof react.createElement === 'function',
+          hasJsx: typeof runtime.jsx === 'function',
+          hasSwitch: typeof primitives.Switch === 'function',
+          apply() {},
+        };
+      },
+    });
+  `, bundlePath => {
+    delete (globalThis as { __testKitLoadCount?: number }).__testKitLoadCount
+    const first = loadClientBundle<{ loads: number; hasReact: boolean; hasJsx: boolean; hasSwitch: boolean }>(
+      bundlePath,
+      { expectedId: '@miorin/example-plugin' },
+    )
+    const second = loadClientBundle<{ loads: number }>(bundlePath, { expectedId: '@miorin/example-plugin' })
+    assert.equal(first.id, '@miorin/example-plugin')
+    assert.equal(first.plugin.hasReact, true)
+    assert.equal(first.plugin.hasJsx, true)
+    assert.equal(first.plugin.hasSwitch, true)
+    assert.equal(first.plugin.loads, 1)
+    assert.equal(second.plugin.loads, 2)
+    assert.deepEqual(first.requiredModules, [
+      'react',
+      'react/jsx-runtime',
+      '@deepseek-ai/dsh-client-ui-primitives',
+    ])
+    assert.deepEqual(Object.getOwnPropertyDescriptor(globalThis, 'window'), prevDescriptor)
+    delete (globalThis as { __testKitLoadCount?: number }).__testKitLoadCount
+  })
+})
+
+test('loadClientBundle rejects missing loader calls, id mismatches, leaked @miorin/*, and unlisted externals', async () => {
+  await withTempBundle('const noop = 1;', bundlePath => {
+    assert.throws(() => loadClientBundle(bundlePath), /did not call window\.__ModuleLoader__\.load/)
+  })
+
+  await withTempBundle(`
+    window.__ModuleLoader__.load({
+      id: '@miorin/actual-id',
+      factory() { return { apply() {} }; },
+    });
+  `, bundlePath => {
+    assert.throws(
+      () => loadClientBundle(bundlePath, { expectedId: '@miorin/other-id' }),
+      /Expected client bundle id "@miorin\/other-id", got "@miorin\/actual-id"/,
+    )
+  })
+
+  await withTempBundle(`
+    window.__ModuleLoader__.load({
+      id: '@miorin/leaked',
+      factory(require) {
+        require('@miorin/dsh-plugin-knobs-ui');
+        return { apply() {} };
+      },
+    });
+  `, bundlePath => {
+    assert.throws(
+      () => loadClientBundle(bundlePath),
+      /Development library "@miorin\/dsh-plugin-knobs-ui" leaked unbundled into client\.js/,
+    )
+    assert.throws(
+      () => loadClientBundle(bundlePath, { modules: { '@miorin/dsh-plugin-knobs-ui': {} } }),
+      /Development library "@miorin\/dsh-plugin-knobs-ui" leaked unbundled into client\.js/,
+    )
+    const allowed = loadClientBundle<{ value: string }>(bundlePath, {
+      allowExternal: ['@miorin/dsh-plugin-knobs-ui'],
+      modules: { '@miorin/dsh-plugin-knobs-ui': { ok: true } },
+    })
+    assert.equal(allowed.id, '@miorin/leaked')
+  })
+
+  await withTempBundle(`
+    window.__ModuleLoader__.load({
+      id: '@miorin/unlisted',
+      factory(require) {
+        require('@deepseek-ai/dsh-client-store');
+        return { apply() {} };
+      },
+    });
+  `, bundlePath => {
+    assert.throws(
+      () => loadClientBundle(bundlePath),
+      /Unexpected runtime require in client\.js: "@deepseek-ai\/dsh-client-store"/,
+    )
+  })
+})
+
+test('createTestContext disposes LIFO, rejects async disposers in disposeSync, and handles dynamic inject', async () => {
+  const order: string[] = []
+  const ctx = createTestContext()
+  ctx.effect(() => () => { order.push('outer-1') }, 'outer-1')
+  ctx.effect(() => () => { order.push('outer-2') }, 'outer-2')
+
+  let mounts = 0
+  let unmounts = 0
+  ctx.inject(['optionalSvc'], scope => {
+    mounts += 1
+    scope.effect(() => () => {
+      unmounts += 1
+      order.push(`inner-${mounts}`)
+    })
+  })
+  assert.equal(mounts, 0)
+  assert.equal(ctx.childScopeCount, 0)
+
+  ctx.setService('optionalSvc', { version: 1 })
+  assert.equal(mounts, 1)
+  assert.equal(ctx.childScopeCount, 1)
+
+  ctx.removeService('optionalSvc')
+  assert.equal(unmounts, 1)
+  assert.equal(ctx.childScopeCount, 0)
+  assert.equal(ctx.activeEffectCount, 2)
+
+  ctx.provide('optionalSvc', { version: 2 })
+  assert.equal(mounts, 2)
+
+  await ctx.dispose()
+  assert.deepEqual(order, ['inner-1', 'inner-2', 'outer-2', 'outer-1'])
+  ctx.assertClean()
+
+  const asyncCtx = createTestContext()
+  asyncCtx.effect(() => async () => {}, 'async-effect')
+  assert.throws(() => asyncCtx.disposeSync(), /async disposer.*await ctx\.dispose\(\)/)
+  await asyncCtx.dispose()
+  asyncCtx.assertClean()
+
+  const dirtyCtx = createTestContext()
+  dirtyCtx.locale.register('ns', makeEightLocaleTable('Hi'))
+  dirtyCtx.slots.register({ name: 'panel' }, () => null)
+  const extra = createObservableSource(0)
+  const unsubExtra = extra.subscribe(() => {})
+  assert.throws(() => dirtyCtx.assertClean([extra]), /registered slot.*locale namespace.*extraSources\[0\]/)
+  unsubExtra()
+  await dirtyCtx.dispose()
+})
+
+test('createTestSlotRegistry sorts by priority/order, keeps entries() stable, and defers undeclared slots', () => {
+  const slots = createTestSlotRegistry({ declaredSlots: [] })
+  const events: string[] = []
+  const disposeWait = slots.inject('late.slot', () => {
+    events.push('mount')
+    const unregLow = slots.register({ name: 'late.slot', id: 'low', priority: 10 }, () => 'low')
+    const unregHigh = slots.register({ name: 'late.slot', id: 'high', priority: -5 }, () => 'high')
+    const unregOrder = slots.register({ name: 'late.slot', id: 'order-1', priority: -5, order: -1 }, () => 'order-1')
+    return [() => { events.push('u1'); unregLow() }, () => { events.push('u2'); unregHigh() }, () => { events.push('u3'); unregOrder() }]
+  })
+
+  assert.equal(slots.pendingInjectCount, 1)
+  assert.equal(slots.has('late.slot'), false)
+
+  slots.declareSlot('late.slot')
+  assert.equal(slots.pendingInjectCount, 0)
+  assert.deepEqual(slots.entriesOfSlot('late.slot').map(entry => entry.options.id), ['order-1', 'high', 'low'])
+  assert.equal(slots.require('late.slot').options.id, 'order-1')
+  assert.equal(slots.entries('late.slot'), slots.entries('late.slot'))
+  assert.throws(() => slots.require('missing.slot'), /Expected slot "missing\.slot"/)
+
+  slots.undeclareSlot('late.slot')
+  assert.equal(slots.size, 0)
+  assert.deepEqual(events, ['mount', 'u3', 'u2', 'u1'])
+  disposeWait()
+})
+
+test('real React slot host binds hooks, Tooltip preserves anchor, controls fire, and locale switch updates Memo', async t => {
+  const dom = installDomEnvironment({ fromUrl: import.meta.url })
+  const ctx = createTestContext({ activeLocale: 'zh' })
+  const form = createTestConfigForm({ enabled: false })
+  ctx.configForms.register('sample', form)
+  ctx.effect(() => ctx.locale.register('sample', makeEightLocaleTable(locale => (
+    locale === 'zh' ? '启用 ({count})' : `Enable-${locale} ({count})`
+  ))))
+
+  const bundle = await withTempBundle(`
+    window.__ModuleLoader__.load({
+      id: '@miorin/react-harness-sample',
+      factory(require) {
+        const React = require('react');
+        const { Switch, Button, Input, ShortcutKeys, Tooltip } = require('@deepseek-ai/dsh-client-ui-primitives');
+        const Label = React.memo(function Label({ t }) {
+          return React.createElement('span', { className: 'label' }, t('greeting', { count: 2 }));
+        });
+        return {
+          apply(ctx) {
+            ctx.effect(() => ctx.slots.register({
+              name: 'settings.panel',
+              locale: 'sample',
+              inject: () => ({ hooks: { prefs: ctx.configForms.get('sample') } }),
+            }, function Panel({ t, usePrefs }) {
+              const enabled = usePrefs(snap => snap.value.enabled);
+              const writable = usePrefs(snap => snap.writable);
+              return React.createElement(
+                'div',
+                null,
+                React.createElement(Label, { t }),
+                React.createElement(Tooltip, { label: 'tip' },
+                  React.createElement(Switch, {
+                    label: t('greeting', { count: 2 }),
+                    checked: enabled,
+                    disabled: !writable,
+                    onChange: next => { void ctx.configForms.get('sample').set('enabled', next); },
+                  }),
+                ),
+                React.createElement(Button, { variant: 'outline' }, 'Save'),
+                React.createElement(Input, { value: 'abc', onChange: () => {} }),
+                React.createElement(ShortcutKeys, { keys: ['Cmd', 'K'] }),
+              );
+            }));
+          },
+        };
+      },
+    });
+  `, async bundlePath => {
+    const loaded = loadClientBundle(bundlePath, { expectedId: '@miorin/react-harness-sample' })
+    loaded.plugin.apply(ctx)
+    const roots = loaded.createRootManager()
+    t.after(async () => {
+      await roots.unmountAllAsync()
+      await ctx.dispose()
+      dom.restore()
+      ctx.assertClean([form])
+    })
+
+    const mounted = await roots.mountSlotAsync(ctx.slots.require('settings.panel'), { locale: ctx.locale })
+    const switchEl = mounted.container.querySelector<HTMLButtonElement>('[role="switch"]')
+    assert.ok(switchEl)
+    assert.equal(switchEl.parentElement, mounted.container.firstElementChild, 'Tooltip must not wrap its anchor')
+    assert.equal(switchEl.getAttribute('aria-checked'), 'false')
+    assert.equal(mounted.container.querySelector('.label')?.textContent, '启用 (2)')
+    assert.deepEqual([...mounted.container.querySelectorAll('kbd')].map(el => el.textContent), ['Cmd', 'K'])
+
+    await roots.act(async () => { switchEl.click() })
+    assert.deepEqual(form.setCalls, [['enabled', true]])
+    assert.equal(switchEl.getAttribute('aria-checked'), 'true')
+
+    await roots.act(async () => { ctx.locale.setLocale('en') })
+    assert.equal(mounted.container.querySelector('.label')?.textContent, 'Enable-en (2)')
+
+    await roots.act(async () => { form.setWritable(false) })
+    assert.equal(switchEl.disabled, true)
+    return loaded
+  })
+  assert.ok(bundle)
+})
+
+test('assertEightLocaleParity and extractPlaceholders accept valid tables and diagnose every mismatch', () => {
+  assert.deepEqual(extractPlaceholders('Value {b} then {a} and {b}'), ['a', 'b'])
+  assertEightLocaleParity(makeEightLocaleTable('Count: {n}'))
+
+  const missingLocale = makeEightLocaleTable('ok')
+  delete missingLocale.ru
+  assert.throws(() => assertEightLocaleParity(missingLocale), /missing locale "ru"/)
+
+  const extraLocale = { ...makeEightLocaleTable('ok'), tlh: { greeting: 'nuqneH' } }
+  assert.ok(validateEightLocaleParity(extraLocale).some(msg => msg.includes('unexpected locale "tlh"')))
+
+  const extraKey = makeEightLocaleTable('ok')
+  extraKey.fr.extra = 'bonjour'
+  assert.throws(() => assertEightLocaleParity(extraKey), /locale "fr" has extra key "extra"/)
+
+  const blank = makeEightLocaleTable(locale => (locale === 'de' ? '   ' : 'ok'))
+  assert.throws(() => assertEightLocaleParity(blank), /locale "de" key "greeting" must not be blank/)
+  assertEightLocaleParity(blank, { allowEmpty: true })
+
+  const badPlaceholder = makeEightLocaleTable(locale => (locale === 'ja' ? '数量 {count}' : 'Count {n}'))
+  assert.throws(() => assertEightLocaleParity(badPlaceholder), /placeholders \[count\] do not match "en" \[n\]/)
+})
+
+test('createMemoryStorage injects read/write faults without corrupting state and dispatches storage events', () => {
+  const dom = installDomEnvironment({ fromUrl: import.meta.url, initialStorage: { a: '1' } })
+  try {
+    const received: Array<{ key: string | null; oldValue: string | null; newValue: string | null }> = []
+    dom.window.addEventListener('storage', event => {
+      const storageEvent = event as StorageEvent
+      received.push({ key: storageEvent.key, oldValue: storageEvent.oldValue, newValue: storageEvent.newValue })
+    })
+    dom.dispatchStorageEvent({ key: 'a', oldValue: '1', newValue: '2' })
+    assert.deepEqual(received, [{ key: 'a', oldValue: '1', newValue: '2' }])
+
+    const storage = createMemoryStorage({ k: 'v' })
+    storage.setBlocked({ write: true })
+    assert.throws(() => storage.setItem('k', 'changed'), /QuotaExceededError/)
+    assert.throws(() => storage.removeItem('k'), /QuotaExceededError/)
+    assert.throws(() => storage.clear(), /QuotaExceededError/)
+    assert.equal(storage.getItem('k'), 'v')
+    assert.equal(storage.writes, 0)
+
+    storage.setBlocked({ read: true })
+    assert.throws(() => storage.getItem('k'), /Storage read blocked/)
+    assert.throws(() => storage.length, /Storage read blocked/)
+    assert.throws(() => storage.key(0), /Storage read blocked/)
+    storage.setBlocked(false)
+    assert.deepEqual(storage.snapshot(), { k: 'v' })
+  } finally {
+    dom.restore()
+  }
+})
+
+test('published declarations in dist/ do not leak react, react-dom, jsdom, or @deepseek-ai/*', async () => {
+  const distDir = join(PKG_ROOT, 'dist')
+  const entries = (await readdir(distDir)).filter(name => name.endsWith('.d.ts')).sort()
+  assert.ok(entries.length > 0, 'expected emitted declaration files in dist/')
+  for (const name of entries) {
+    const raw = await readFile(join(distDir, name), 'utf8')
+    const code = raw.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/.*$/gm, '')
+    assert.ok(!code.includes('@deepseek-ai/'), `dist/${name} leaked @deepseek-ai/`)
+    assert.ok(!/(?:from|import\s*\()\s*['"]react(?:\/|['"])/.test(code), `dist/${name} leaked react`)
+    assert.ok(!/(?:from|import\s*\()\s*['"]react-dom(?:\/|['"])/.test(code), `dist/${name} leaked react-dom`)
+    assert.ok(!/(?:from|import\s*\()\s*['"]jsdom['"]/.test(code), `dist/${name} leaked jsdom`)
+    assert.ok(!/\/\/\/\s*<reference\b/.test(raw), `dist/${name} leaked triple-slash reference directive`)
+  }
+})
