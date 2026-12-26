@@ -29,13 +29,17 @@ DeepSeek Harness 插件的客户端构建产物 `client.js` 是浏览器 classic
    以便纯宿主插件在不安装 React/JSDOM 的前提下使用 `createTestContext`、
    `createObservableSource` 与 `assertEightLocaleParity`。
    发布类型 `dist/*.d.ts` 不导入也不泄漏 `@deepseek-ai/*`、`react`、`react-dom` 或 `jsdom` 声明。
-2. **单一 React 实例**：`loadClientBundle`、
+2. **单一 React 实例与惰性解析**：`loadClientBundle`、
    `createSlotElement` 与 `createDomRootManager` 均通过以消费插件产物路径为锚点的 `createRequire` 解析 `react`、
    `react/jsx-runtime` 与 `react-dom/client`，避免多份 React 实例导致的 `Invalid hook call`。
-3. **严格的 `client.js` 模块表门禁**：`factory(require)` 默认只放行 `react`、
+   `loadClientBundle` 仅在束代码实际 `require` React/JSX/UI 原语或调用方访问 React 辅助方法时才解析它们，
+   使无 React 依赖的纯 DOM/CSS 客户端插件也能直接运行。
+3. **严格的 `client.js` 模块表门禁与包内懒分块**：`factory(require)` 默认只放行 `react`、
    `react/jsx-runtime`、`react-dom`、`react-dom/client`、
    `@deepseek-ai/dsh-client-ui-primitives`（含 `/client`）以及调用方显式传入的 `modules` / `allowExternal`。
-   任何 `@miorin/*` 开发库泄漏（除非显式加入 `allowExternal`）或未列出的外部 `require` 均立即抛错。
+   任何 `@miorin/*` 开发库泄漏（除非显式加入 `allowExternal`）或未列出的外部 `require` 均立即抛错；
+   `require.async` 仅加载同目录或 `options.chunks` 显式映射的包内分块，拦截路径越界与分块 `id` 不匹配，
+   并缓存分块导出以防重复求值。
 4. **同域 `vm.Script` 执行**：使用 `new vm.Script(code, { filename }).runInThisContext()`，
    确保同一份 `client.js` 可在多个用例间反复干净加载，并实时感知 `globalThis` 上的 `fetch` 替身、
    `document` 与 `node:test` 假定时器；执行结束无论成败均恢复先前的 `window` 与 `__ModuleLoader__`。

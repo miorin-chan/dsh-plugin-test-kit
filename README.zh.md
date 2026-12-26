@@ -64,7 +64,7 @@ test('设置开关更新 configForm 并在卸载时清理干净', async t => {
 
 | 辅助函数 | 用途 |
 | --- | --- |
-| `loadClientBundle(urlOrPath, options?)` | 通过 `vm.Script` 加载 `client.js`，捕获并恢复 `window.__ModuleLoader__`，拦截泄漏的 `@miorin/*` 与未授权外部依赖，并绑定消费插件的 React 实例。 |
+| `loadClientBundle(urlOrPath, options?)` | 通过 `vm.Script` 加载 `client.js`，捕获并恢复 `window.__ModuleLoader__`，按需惰性解析 React 以免除纯 DOM 插件的 `react` 依赖，支持包内 `require.async` 懒加载分块（`chunks`、`requiredAsyncModules`、`loadedChunks`），拦截泄漏的 `@miorin/*` 与未授权外部依赖，并绑定消费插件的 React 实例。 |
 | `installDomEnvironment(options?)` | 用属性描述符在 `globalThis` 安装隔离 `JSDOM` 环境（兼容 Node 22+ `navigator`），补齐内存 `localStorage` 与 `ResizeObserver`/`matchMedia`/`CSS` 垫片，并返回 `restore()`。 |
 | `createTestContext(options?)` | 创建结构化 Cordis `Context`，预置 `locale`、`slots`、`configForms`，支持 LIFO 清理（`disposeSync`/`dispose`）、动态 `inject` 与 `assertClean()`。 |
 | `createTestSlotRegistry(options?)` | 结构化 `SlotRegistry`，支持 `priority`/`order` 排序、延迟 `declareSlot`/`undeclareSlot`、稳定 `entries()` 引用与 `subscribe()`。 |

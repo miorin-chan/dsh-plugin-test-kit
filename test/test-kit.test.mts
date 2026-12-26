@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
 import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { test } from 'node:test'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import {
   DSH_LOCALES,
   assertEightLocaleParity,
@@ -136,6 +137,106 @@ test('loadClientBundle rejects missing loader calls, id mismatches, leaked @mior
       () => loadClientBundle(bundlePath),
       /Unexpected runtime require in client\.js: "@deepseek-ai\/dsh-client-store"/,
     )
+  })
+})
+
+test('loadClientBundle resolves React lazily so non-React bundles work without react installed', async () => {
+  await withTempBundle(`
+    window.__ModuleLoader__.load({
+      id: '@miorin/non-react',
+      factory() {
+        return {
+          inject: ['locale'],
+          apply(ctx) {
+            ctx.effect(() => ctx.locale.register('non-react', {
+              en: { title: 'Plain' }, zh: { title: '纯' }, ja: { title: '素' }, de: { title: 'Pur' },
+              es: { title: 'Puro' }, fr: { title: 'Pur' }, pt: { title: 'Puro' }, ru: { title: 'Чисто' },
+            }));
+          },
+        };
+      },
+    });
+  `, bundlePath => {
+    const distUrl = pathToFileURL(join(PKG_ROOT, 'dist', 'index.js')).href
+    // Run in a fresh Node process so prior tests have not warmed Module's resolve cache for react.
+    const script = `
+      import assert from 'node:assert/strict'
+      import Module from 'node:module'
+      const orig = Module._resolveFilename
+      Module._resolveFilename = function (request, parent, isMain, options) {
+        if (request === 'react' || request === 'react/jsx-runtime') {
+          const error = new Error("Cannot find module '" + request + "'")
+          error.code = 'MODULE_NOT_FOUND'
+          throw error
+        }
+        return orig.call(Module, request, parent, isMain, options)
+      }
+      const { assertEightLocaleParity, createTestContext, loadClientBundle } = await import(${JSON.stringify(distUrl)})
+      const loaded = loadClientBundle(${JSON.stringify(bundlePath)}, { expectedId: '@miorin/non-react' })
+      const ctx = createTestContext()
+      loaded.plugin.apply(ctx)
+      assert.deepEqual(loaded.requiredModules, [])
+      assertEightLocaleParity(ctx.locale.getNamespace('non-react'))
+      ctx.disposeSync()
+      ctx.assertClean()
+      assert.throws(() => loaded.react, /Cannot find module 'react'/)
+    `
+    const result = spawnSync(process.execPath, ['--input-type=module', '-e', script], { encoding: 'utf8' })
+    assert.equal(result.status, 0, result.stderr || result.stdout)
+  })
+})
+
+test('loadClientBundle loads package-local lazy chunks via require.async and rejects traversal or id mismatch', async () => {
+  await withTempBundle(`
+    window.__ModuleLoader__.load({
+      id: '@miorin/chunked',
+      factory(require) {
+        return {
+          loadExtra: () => require.async('./client.extra.js'),
+          loadBadId: () => require.async('./client.bad.js'),
+          loadEscape: () => require.async('../escape.js'),
+        };
+      },
+    });
+  `, async bundlePath => {
+    const dir = dirname(bundlePath)
+    await writeFile(join(dir, 'client.extra.js'), `
+      window.__ModuleLoader__.load({
+        id: '@miorin/chunked',
+        chunk: 'client.extra.js',
+        factory() {
+          globalThis.__testKitChunkLoads = (globalThis.__testKitChunkLoads || 0) + 1;
+          return { count: globalThis.__testKitChunkLoads };
+        },
+      });
+    `, 'utf8')
+    await writeFile(join(dir, 'client.bad.js'), `
+      window.__ModuleLoader__.load({
+        id: '@miorin/other',
+        chunk: 'client.bad.js',
+        factory() { return {}; },
+      });
+    `, 'utf8')
+
+    delete (globalThis as { __testKitChunkLoads?: number }).__testKitChunkLoads
+    const loaded = loadClientBundle<{
+      loadExtra(): Promise<{ count: number }>
+      loadBadId(): Promise<unknown>
+      loadEscape(): Promise<unknown>
+    }>(bundlePath, { expectedId: '@miorin/chunked' })
+    assert.deepEqual(loaded.loadedChunks, [])
+    assert.deepEqual(loaded.requiredAsyncModules, [])
+
+    const first = await loaded.plugin.loadExtra()
+    const second = await loaded.plugin.loadExtra()
+    assert.deepEqual(first, { count: 1 })
+    assert.deepEqual(second, { count: 1 })
+    assert.deepEqual(loaded.loadedChunks, ['client.extra.js'])
+    assert.deepEqual(loaded.requiredAsyncModules, ['./client.extra.js', './client.extra.js'])
+
+    await assert.rejects(() => loaded.plugin.loadBadId(), /id "@miorin\/other" does not match bundle id "@miorin\/chunked"/)
+    await assert.rejects(() => loaded.plugin.loadEscape(), /Invalid lazy client chunk specifier "\.\.\/escape\.js"/)
+    delete (globalThis as { __testKitChunkLoads?: number }).__testKitChunkLoads
   })
 })
 

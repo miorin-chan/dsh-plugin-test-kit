@@ -66,7 +66,7 @@ test('settings toggle updates configForm and cleans up on dispose', async t => {
 
 | Helper | Purpose |
 | --- | --- |
-| `loadClientBundle(urlOrPath, options?)` | Evaluates `client.js` via `vm.Script`, captures/restores `window.__ModuleLoader__`, blocks leaked `@miorin/*` and unlisted externals, and binds React helpers to the consumer's React instance. |
+| `loadClientBundle(urlOrPath, options?)` | Evaluates `client.js` via `vm.Script`, captures/restores `window.__ModuleLoader__`, resolves React lazily so non-React bundles need no `react` dependency, supports package-local `require.async` chunks (`chunks`, `requiredAsyncModules`, `loadedChunks`), blocks leaked `@miorin/*` and unlisted externals, and binds React helpers to the consumer's React instance. |
 | `installDomEnvironment(options?)` | Installs an isolated `JSDOM` environment on `globalThis` via property descriptors (safe for Node 22+ `navigator`), adds `localStorage` and `ResizeObserver`/`matchMedia`/`CSS` shims, and returns `restore()`. |
 | `createTestContext(options?)` | Creates a structural Cordis `Context` with pre-wired `locale`, `slots`, and `configForms`, LIFO disposal (`disposeSync` / `dispose`), reactive `inject`, and `assertClean()`. |
 | `createTestSlotRegistry(options?)` | Structural `SlotRegistry` with `priority`/`order` sorting, deferred `declareSlot`/`undeclareSlot`, stable `entries()`, and versioned `subscribe()`. |
