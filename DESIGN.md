@@ -41,6 +41,8 @@ DeepSeek Harness 插件的客户端构建产物 `client.js` 是浏览器 classic
    `document` 与 `node:test` 假定时器；执行结束无论成败均恢复先前的 `window` 与 `__ModuleLoader__`。
 5. **对称生命周期与安全全局恢复**：`createTestContext` 按 LIFO 顺序释放子作用域、
    事件监听与 `effect`，支持 `ctx.inject` 在依赖出现与撤回时动态挂卸内层作用域；
+   `ctx.slots.register` 与 `ctx.slots.inject`（含子作用域的 `scope.slots`）自动绑定到调用作用域的 `effect` 生命周期，
+   与真实 DSH 中继承 Cordis `Service` 的 `SlotRegistry` 保持一致（`locale.register` 仍需显式通过 `ctx.effect` 释放）。
    `installDomEnvironment` 通过属性描述符读写替换并恢复 `globalThis`（兼容 Node 22+ 只读 getter `navigator`）。
 
 ## 成功标准

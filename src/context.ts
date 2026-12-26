@@ -76,6 +76,7 @@ interface InjectWatcher {
 
 const RESERVED_KEYS = new Set([
   'fiber',
+  'slots',
   'effect',
   'on',
   'emit',
@@ -178,6 +179,22 @@ export function createTestContext<TServices extends Record<string, unknown> = Re
       return cleanup
     }
 
+    const scopedSlots = Object.create(slots) as TestSlotRegistry
+    scopedSlots.register = (entryOptions, component) => (
+      registerEffect(() => slots.register(entryOptions, component)) as () => void
+    )
+    scopedSlots.inject = (slotName, callback) => (
+      registerEffect(() => slots.inject(slotName, callback)) as () => void
+    )
+    Object.defineProperty(target, 'slots', {
+      get: () => (services.get('slots') === slots ? scopedSlots : services.get('slots')),
+      enumerable: true,
+      configurable: true,
+    })
+    target.get = (name: string) => (
+      name === 'slots' && services.get('slots') === slots ? scopedSlots : services.get(name)
+    )
+
     const state: ScopeState = {
       effects,
       eventCleanups,
@@ -189,7 +206,8 @@ export function createTestContext<TServices extends Record<string, unknown> = Re
         eventCleanups.length = 0
         for (const record of [...effects].reverse()) {
           const index = effects.indexOf(record)
-          if (index >= 0) effects.splice(index, 1)
+          if (index < 0) continue
+          effects.splice(index, 1)
           const result = record.dispose()
           if (isPromiseLike(result)) {
             pendingAsyncCleanups.push(result)
@@ -206,7 +224,8 @@ export function createTestContext<TServices extends Record<string, unknown> = Re
         eventCleanups.length = 0
         for (const record of [...effects].reverse()) {
           const index = effects.indexOf(record)
-          if (index >= 0) effects.splice(index, 1)
+          if (index < 0) continue
+          effects.splice(index, 1)
           await record.dispose()
         }
       },
@@ -250,7 +269,8 @@ export function createTestContext<TServices extends Record<string, unknown> = Re
       scope.eventCleanups.length = 0
       for (const record of [...scope.effects].reverse()) {
         const index = scope.effects.indexOf(record)
-        if (index >= 0) scope.effects.splice(index, 1)
+        if (index < 0) continue
+        scope.effects.splice(index, 1)
         const result = record.dispose()
         if (isPromiseLike(result)) pendingAsyncCleanups.push(result)
       }

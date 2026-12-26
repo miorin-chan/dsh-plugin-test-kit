@@ -189,6 +189,34 @@ test('createTestContext disposes LIFO, rejects async disposers in disposeSync, a
   await dirtyCtx.dispose()
 })
 
+test('createTestContext binds slots.register and slots.inject to the calling scope effects', () => {
+  const ctx = createTestContext()
+  ctx.slots.inject('root.slot', () => ctx.slots.register({ name: 'root.slot', id: 'root' }, () => 'root'))
+  assert.equal(ctx.slots.has('root.slot'), true)
+
+  ctx.inject(['optionalSvc'], scope => {
+    scope.slots.register({ name: 'inner.slot', id: 'inner' }, () => 'inner')
+  })
+  assert.equal(ctx.slots.has('inner.slot'), false)
+
+  ctx.setService('optionalSvc', { ready: true })
+  assert.equal(ctx.slots.has('inner.slot'), true)
+  ctx.removeService('optionalSvc')
+  assert.equal(ctx.slots.has('inner.slot'), false)
+  assert.equal(ctx.slots.has('root.slot'), true)
+
+  const manualCtx = createTestContext()
+  const off = manualCtx.slots.register({ name: 'manual.slot', id: 'm' }, () => null)
+  assert.equal(manualCtx.activeEffectCount, 1)
+  off()
+  assert.equal(manualCtx.activeEffectCount, 0)
+  manualCtx.assertClean()
+
+  ctx.disposeSync()
+  assert.equal(ctx.slots.size, 0)
+  ctx.assertClean()
+})
+
 test('createTestSlotRegistry sorts by priority/order, keeps entries() stable, and defers undeclared slots', () => {
   const slots = createTestSlotRegistry({ declaredSlots: [] })
   const events: string[] = []
