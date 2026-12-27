@@ -407,7 +407,7 @@ test('real React slot host binds hooks, Tooltip preserves anchor, controls fire,
     const mounted = await roots.mountSlotAsync(ctx.slots.require('settings.panel'), { locale: ctx.locale })
     const switchEl = mounted.container.querySelector<HTMLButtonElement>('[role="switch"]')
     assert.ok(switchEl)
-    assert.equal(switchEl.parentElement, mounted.container.firstElementChild, 'Tooltip must not wrap its anchor')
+    assert.ok(switchEl.parentElement === mounted.container.firstElementChild, 'Tooltip must not wrap its anchor')
     assert.equal(switchEl.getAttribute('aria-checked'), 'false')
     assert.equal(mounted.container.querySelector('.label')?.textContent, '启用 (2)')
     assert.deepEqual([...mounted.container.querySelectorAll('kbd')].map(el => el.textContent), ['Cmd', 'K'])
