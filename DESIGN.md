@@ -44,9 +44,14 @@ DeepSeek Harness 插件的客户端构建产物 `client.js` 是浏览器 classic
    确保同一份 `client.js` 可在多个用例间反复干净加载，并实时感知 `globalThis` 上的 `fetch` 替身、
    `document` 与 `node:test` 假定时器；执行结束无论成败均恢复先前的 `window` 与 `__ModuleLoader__`。
 5. **对称生命周期与安全全局恢复**：`createTestContext` 按 LIFO 顺序释放子作用域、
-   事件监听与 `effect`，支持 `ctx.inject` 在依赖出现与撤回时动态挂卸内层作用域；
-   `ctx.slots.register` 与 `ctx.slots.inject`（含子作用域的 `scope.slots`）自动绑定到调用作用域的 `effect` 生命周期，
-   与真实 DSH 中继承 Cordis `Service` 的 `SlotRegistry` 保持一致（`locale.register` 仍需显式通过 `ctx.effect` 释放）。
+   事件监听与 `effect`（支持返回 `Promise<EffectDisposer>`，
+   早于安装完成释放时立即执行解析出的清理函数并在 `await ctx.dispose()` 中等待收尾），
+   `ctx.provide` 返回仅在当前槽位仍指向同一服务值（`Object.is`）时才移除的幂等清理函数，
+   `ctx.inject` 在依赖出现与撤回时动态挂卸内层作用域并返回可调用且带 `.dispose()` 自引用的清理函数；
+   `ctx.slots.register`、`ctx.slots.registerFactory` 与 `ctx.slots.inject`（含子作用域的 `scope.slots`）
+   自动绑定到调用作用域的 `effect` 生命周期，工厂定义与普通插槽条目分开存放（与 DSH `SlotRegistry` 一致，
+   `registerFactory` 接收 `(options, component)` 并在重复定义时抛错），
+   `locale.register` 仍需显式通过 `ctx.effect` 释放。
    `installDomEnvironment` 通过属性描述符读写替换并恢复 `globalThis`（兼容 Node 22+ 只读 getter `navigator`）。
 
 ## 成功标准

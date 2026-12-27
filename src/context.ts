@@ -14,6 +14,9 @@ export type InjectDepsInput =
 /** Disposer returned by `ctx.effect(...)`. */
 export type EffectDisposer = void | (() => void | Promise<void>)
 
+/** Idempotent disposer returned by `ctx.inject(...)`, callable directly or via `.dispose()`. */
+export type InjectDisposer = (() => void) & { readonly dispose: () => void }
+
 /** Options for {@link createTestContext}. */
 export interface TestContextOptions<TServices extends Record<string, unknown> = Record<string, unknown>> {
   readonly fiberId?: string
@@ -35,14 +38,14 @@ export interface TestContext {
   readonly locale: TestLocaleRuntime
   readonly slots: TestSlotRegistry
   readonly configForms: TestConfigForms
-  effect(install: () => EffectDisposer, label?: string): () => void | Promise<void>
+  effect(install: () => EffectDisposer | Promise<EffectDisposer>, label?: string): () => void | Promise<void>
   on(event: string, listener: (...args: any[]) => void): () => void
   emit(event: string, ...args: any[]): void
-  provide(name: string, value?: unknown): void
+  provide(name: string, value?: unknown): () => void
   setService(name: string, value: unknown): void
   removeService(name: string): void
   get(name: string): unknown
-  inject(deps: InjectDepsInput, callback: (scope: any) => EffectDisposer): () => void
+  inject(deps: InjectDepsInput, callback: (scope: any) => EffectDisposer): InjectDisposer
   disposeSync(): void
   dispose(): Promise<void>
   assertClean(extraSources?: readonly CountedSource[]): void
@@ -139,11 +142,80 @@ export function createTestContext<TServices extends Record<string, unknown> = Re
     const eventCleanups: Array<() => void> = []
     const watchers = new Set<InjectWatcher>()
 
-    const registerEffect = (install: () => EffectDisposer, label?: string): (() => void | Promise<void>) => {
+    const trackAsyncCleanup = (promise: Promise<unknown>): void => {
+      if (!pendingAsyncCleanups.includes(promise)) {
+        pendingAsyncCleanups.push(promise)
+      }
+    }
+
+    const registerEffect = (
+      install: () => EffectDisposer | Promise<EffectDisposer>,
+      label?: string,
+    ): (() => void | Promise<void>) => {
       const cleanup = install()
+      if (!isPromiseLike(cleanup)) {
+        const record: EffectRecord = {
+          label,
+          dispose: typeof cleanup === 'function' ? cleanup : () => {},
+        }
+        effects.push(record)
+        let active = true
+        return () => {
+          if (!active) return
+          active = false
+          const index = effects.indexOf(record)
+          if (index >= 0) effects.splice(index, 1)
+          return record.dispose()
+        }
+      }
+
+      let disposed = false
+      let cleanupRan = false
+      let installSettled = false
+      let resolvedCleanup: (() => void | Promise<void>) | undefined
+      let installFailure: { readonly error: unknown } | undefined
+      let trackedPromise: Promise<void> | undefined
+
+      const runCleanupOnce = (): void | Promise<void> => {
+        if (cleanupRan) return
+        cleanupRan = true
+        if (installFailure !== undefined) throw installFailure.error
+        return resolvedCleanup?.()
+      }
+
+      const settled = Promise.resolve(cleanup).then(
+        (resolved) => {
+          installSettled = true
+          if (typeof resolved === 'function') resolvedCleanup = resolved
+          if (disposed) return runCleanupOnce()
+          return undefined
+        },
+        (error: unknown) => {
+          installSettled = true
+          installFailure = { error }
+          if (disposed) {
+            cleanupRan = true
+            throw error
+          }
+          return undefined
+        },
+      )
+      settled.catch(() => {})
+
       const record: EffectRecord = {
         label,
-        dispose: typeof cleanup === 'function' ? cleanup : () => {},
+        dispose: () => {
+          disposed = true
+          if (installSettled) return runCleanupOnce()
+          if (trackedPromise === undefined) {
+            trackedPromise = settled.then(async () => {
+              await runCleanupOnce()
+            })
+            trackedPromise.catch(() => {})
+            trackAsyncCleanup(trackedPromise)
+          }
+          return trackedPromise
+        },
       }
       effects.push(record)
       let active = true
@@ -183,6 +255,9 @@ export function createTestContext<TServices extends Record<string, unknown> = Re
     scopedSlots.register = (entryOptions, component) => (
       registerEffect(() => slots.register(entryOptions, component)) as () => void
     )
+    scopedSlots.registerFactory = (entryOptions, component) => (
+      registerEffect(() => slots.registerFactory(entryOptions, component)) as () => void
+    )
     scopedSlots.inject = (slotName, callback) => (
       registerEffect(() => slots.inject(slotName, callback)) as () => void
     )
@@ -210,7 +285,7 @@ export function createTestContext<TServices extends Record<string, unknown> = Re
           effects.splice(index, 1)
           const result = record.dispose()
           if (isPromiseLike(result)) {
-            pendingAsyncCleanups.push(result)
+            trackAsyncCleanup(result)
             throw new Error(
               `Effect${record.label ? ` "${record.label}"` : ''} returned an async disposer; use "await ctx.dispose()" instead.`,
             )
@@ -233,7 +308,7 @@ export function createTestContext<TServices extends Record<string, unknown> = Re
 
     target.effect = registerEffect
     target.on = registerOn
-    target.inject = (deps: InjectDepsInput, callback: (scope: any) => EffectDisposer): (() => void) => {
+    target.inject = (deps: InjectDepsInput, callback: (scope: any) => EffectDisposer): InjectDisposer => {
       const watcher: InjectWatcher = {
         required: normalizeRequiredDeps(deps),
         callback,
@@ -245,13 +320,15 @@ export function createTestContext<TServices extends Record<string, unknown> = Re
       watchers.add(watcher)
       allWatchers.add(watcher)
       reconcileWatcher(watcher)
-      return () => {
+      const dispose = (() => {
         if (!watcher.active) return
         watcher.active = false
         watchers.delete(watcher)
         allWatchers.delete(watcher)
         unmountWatcher(watcher, true)
-      }
+      }) as { (): void; dispose: () => void }
+      dispose.dispose = dispose
+      return dispose
     }
 
     return { state }
@@ -272,7 +349,9 @@ export function createTestContext<TServices extends Record<string, unknown> = Re
         if (index < 0) continue
         scope.effects.splice(index, 1)
         const result = record.dispose()
-        if (isPromiseLike(result)) pendingAsyncCleanups.push(result)
+        if (isPromiseLike(result) && !pendingAsyncCleanups.includes(result)) {
+          pendingAsyncCleanups.push(result)
+        }
       }
     } else {
       scope.disposeSync()
@@ -366,8 +445,16 @@ export function createTestContext<TServices extends Record<string, unknown> = Re
   const rootTarget: Record<string, any> = {
     fiber: { id: options?.fiberId ?? 'test-plugin' },
     emit,
-    provide: (name: string, value?: unknown) => {
+    provide: (name: string, value?: unknown): (() => void) => {
       assignService(name, value)
+      let active = true
+      return () => {
+        if (!active) return
+        active = false
+        if (services.has(name) && Object.is(services.get(name), value)) {
+          assignService(name, undefined)
+        }
+      }
     },
     setService: (name: string, value: unknown) => {
       assignService(name, value)
@@ -396,6 +483,7 @@ export function createTestContext<TServices extends Record<string, unknown> = Re
     const eventCount = countEventListeners()
     if (eventCount > 0) problems.push(`${eventCount} event listener(s)`)
     if (slots.size > 0) problems.push(`${slots.size} registered slot entr(y/ies)`)
+    if (slots.factorySize > 0) problems.push(`${slots.factorySize} registered slot factor(y/ies)`)
     if (slots.listenerCount > 0) problems.push(`${slots.listenerCount} slot listener(s)`)
     if (locale.namespaceCount > 0) problems.push(`${locale.namespaceCount} locale namespace(s)`)
     if (locale.listenerCount > 0) problems.push(`${locale.listenerCount} locale listener(s)`)

@@ -56,6 +56,7 @@ export {
   type CountedSource,
   type EffectDisposer,
   type InjectDepsInput,
+  type InjectDisposer,
   type TestContext,
   type TestContextOptions,
 } from './context.js'

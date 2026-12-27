@@ -38,6 +38,8 @@ export interface TestSlotRegistryOptions {
 /** Minimal structural stand-in for DSH's `SlotRegistry`. */
 export interface TestSlotRegistry {
   register<P = any>(options: TestSlotEntryOptions, component: (props: P) => any): () => void
+  registerFactory<P = any>(options: TestSlotEntryOptions, component: (props: P) => any): () => void
+  factory(name: string): TestStoredSlotEntry | undefined
   inject(slotName: string, callback: () => SlotInjectionDisposer): () => void
   declareSlot(slotName: string): void
   undeclareSlot(slotName: string): void
@@ -49,6 +51,7 @@ export interface TestSlotRegistry {
   getVersion(slotName: string): number
   subscribe(slotName: string, listener: () => void): () => void
   readonly size: number
+  readonly factorySize: number
   readonly pendingInjectCount: number
   readonly listenerCount: number
 }
@@ -79,6 +82,7 @@ export function createTestSlotRegistry(options?: TestSlotRegistryOptions): TestS
   const declareAll = options?.declaredSlots === undefined || options.declaredSlots === 'all'
   const declared = new Set<string>(declareAll || options?.declaredSlots === undefined ? [] : options.declaredSlots)
   const slots = new Map<string, TestStoredSlotEntry[]>()
+  const factories = new Map<string, TestStoredSlotEntry>()
   const versions = new Map<string, number>()
   const listeners = new Map<string, Set<() => void>>()
   const waiters = new Set<SlotWaiter>()
@@ -145,6 +149,23 @@ export function createTestSlotRegistry(options?: TestSlotRegistryOptions): TestS
         emitChange(slotName)
       }
     },
+    registerFactory(entryOptions, component) {
+      const factoryName = entryOptions.name
+      if (factories.has(factoryName)) {
+        throw new Error(`slot factory "${factoryName}" already has a definition`)
+      }
+      const entry: TestStoredSlotEntry = { options: entryOptions, component }
+      factories.set(factoryName, entry)
+      let active = true
+      return () => {
+        if (!active) return
+        active = false
+        if (factories.get(factoryName) === entry) {
+          factories.delete(factoryName)
+        }
+      }
+    },
+    factory: name => factories.get(name),
     inject(slotName, callback) {
       const waiter: SlotWaiter = {
         slotName,
@@ -213,6 +234,9 @@ export function createTestSlotRegistry(options?: TestSlotRegistryOptions): TestS
       let count = 0
       for (const list of slots.values()) count += list.length
       return count
+    },
+    get factorySize() {
+      return factories.size
     },
     get pendingInjectCount() {
       let count = 0

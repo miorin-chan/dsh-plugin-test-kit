@@ -290,6 +290,131 @@ test('createTestContext disposes LIFO, rejects async disposers in disposeSync, a
   await dirtyCtx.dispose()
 })
 
+test('createTestContext provides guarded disposers, inject().dispose(), and async effect settlement', async () => {
+  const ctx = createTestContext()
+  const v1 = { version: 1 }
+  const v2 = { version: 2 }
+
+  // provide() returns an idempotent disposer that only removes the service it installed.
+  const removeV1 = ctx.provide('shared', v1)
+  assert.ok(ctx.get('shared') === v1)
+  const removeV2 = ctx.provide('shared', v2)
+  assert.ok(ctx.get('shared') === v2)
+  removeV1()
+  assert.ok(ctx.get('shared') === v2)
+  removeV2()
+  assert.equal(ctx.get('shared'), undefined)
+  // Calling an already-used disposer after a re-registration is a no-op.
+  ctx.provide('shared', v1)
+  removeV1()
+  assert.ok(ctx.get('shared') === v1)
+
+  // inject() returns a callable function whose .dispose property points to itself.
+  let unmounted = 0
+  const stopInject = ctx.inject(['shared'], scope => {
+    scope.effect(() => () => { unmounted += 1 })
+  })
+  assert.ok(stopInject.dispose === stopInject)
+  assert.equal(ctx.childScopeCount, 1)
+  stopInject.dispose()
+  assert.equal(unmounted, 1)
+  assert.equal(ctx.childScopeCount, 0)
+  stopInject()
+  assert.equal(unmounted, 1)
+
+  // Async effect disposed before install resolves invokes its resolved cleanup exactly once.
+  let resolveInstall!: (cleanup: () => Promise<void>) => void
+  let resolveCleanup!: () => void
+  let cleanupCalls = 0
+  let cleanupDone = false
+  const stopAsync = ctx.effect(() => new Promise(resolve => {
+    resolveInstall = resolve
+  }), 'early-async-effect')
+  assert.equal(ctx.activeEffectCount, 1)
+  const stopPromise = stopAsync()
+  assert.equal(ctx.activeEffectCount, 0)
+
+  resolveInstall(() => new Promise<void>(resolve => {
+    cleanupCalls += 1
+    resolveCleanup = () => {
+      cleanupDone = true
+      resolve()
+    }
+  }))
+  await Promise.resolve()
+  await Promise.resolve()
+  assert.equal(cleanupCalls, 1)
+  assert.equal(cleanupDone, false)
+
+  let disposeSettled = false
+  const disposePromise = ctx.dispose().then(() => { disposeSettled = true })
+  await Promise.resolve()
+  assert.equal(disposeSettled, false)
+  resolveCleanup()
+  await Promise.all([stopPromise, disposePromise])
+  assert.equal(cleanupCalls, 1)
+  assert.equal(cleanupDone, true)
+  ctx.assertClean()
+
+  // Async effect resolved before disposal runs its cleanup during await ctx.dispose().
+  const order: string[] = []
+  const normalAsync = createTestContext()
+  normalAsync.effect(async () => {
+    await Promise.resolve()
+    order.push('installed')
+    return async () => {
+      await Promise.resolve()
+      order.push('cleaned')
+    }
+  }, 'normal-async')
+  await Promise.resolve()
+  await Promise.resolve()
+  assert.deepEqual(order, ['installed'])
+  await normalAsync.dispose()
+  assert.deepEqual(order, ['installed', 'cleaned'])
+  normalAsync.assertClean()
+})
+
+test('createTestSlotRegistry and createTestContext support registerFactory with scoped teardown', () => {
+  const ctx = createTestContext()
+  const render = (props: { readonly label: string }) => props.label
+  ctx.slots.register({ name: 'panel' }, () => null)
+
+  // Factories live separately from regular slot entries and match DSH's (options, component) signature.
+  const stopRootFactory = ctx.slots.registerFactory({ name: 'pkg.root-factory', scope: 'root', inline: true }, render)
+  assert.equal(ctx.slots.size, 1)
+  assert.equal(ctx.slots.factorySize, 1)
+  assert.ok(ctx.slots.factory('pkg.root-factory')?.component === render)
+  assert.throws(
+    () => ctx.slots.registerFactory({ name: 'pkg.root-factory', scope: 'root' }, render),
+    /already has a definition/,
+  )
+
+  ctx.inject(['optionalSvc'], scope => {
+    scope.slots.registerFactory({ name: 'pkg.scoped-factory', scope: 'root' }, render)
+  })
+  assert.equal(ctx.slots.factorySize, 1)
+  const removeSvc = ctx.provide('optionalSvc', { ok: true })
+  assert.equal(ctx.slots.factorySize, 2)
+  assert.ok(ctx.slots.factory('pkg.scoped-factory')?.component === render)
+  removeSvc()
+  assert.equal(ctx.slots.factorySize, 1)
+  assert.equal(ctx.slots.factory('pkg.scoped-factory'), undefined)
+
+  stopRootFactory()
+  assert.equal(ctx.slots.factorySize, 0)
+  assert.equal(ctx.slots.factory('pkg.root-factory'), undefined)
+
+  // Unreleased factory fails assertClean.
+  ctx.slots.registerFactory({ name: 'pkg.leak-factory', scope: 'root' }, render)
+  assert.throws(() => ctx.assertClean(), /registered slot factor/)
+
+  ctx.disposeSync()
+  assert.equal(ctx.slots.size, 0)
+  assert.equal(ctx.slots.factorySize, 0)
+  ctx.assertClean()
+})
+
 test('createTestContext binds slots.register and slots.inject to the calling scope effects', () => {
   const ctx = createTestContext()
   ctx.slots.inject('root.slot', () => ctx.slots.register({ name: 'root.slot', id: 'root' }, () => 'root'))

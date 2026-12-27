@@ -66,8 +66,8 @@ test('设置开关更新 configForm 并在卸载时清理干净', async t => {
 | --- | --- |
 | `loadClientBundle(urlOrPath, options?)` | 通过 `vm.Script` 加载 `client.js`，捕获并恢复 `window.__ModuleLoader__`，按需惰性解析 React 以免除纯 DOM 插件的 `react` 依赖，支持包内 `require.async` 懒加载分块（`chunks`、`requiredAsyncModules`、`loadedChunks`），拦截泄漏的 `@miorin/*` 与未授权外部依赖，并绑定消费插件的 React 实例。 |
 | `installDomEnvironment(options?)` | 用属性描述符在 `globalThis` 安装隔离 `JSDOM` 环境（兼容 Node 22+ `navigator`），补齐内存 `localStorage` 与 `ResizeObserver`/`matchMedia`/`CSS` 垫片，并返回 `restore()`。 |
-| `createTestContext(options?)` | 创建结构化 Cordis `Context`，预置 `locale`、`slots`、`configForms`，支持 LIFO 清理（`disposeSync`/`dispose`）、动态 `inject` 与 `assertClean()`。 |
-| `createTestSlotRegistry(options?)` | 结构化 `SlotRegistry`，支持 `priority`/`order` 排序、延迟 `declareSlot`/`undeclareSlot`、稳定 `entries()` 引用与 `subscribe()`。 |
+| `createTestContext(options?)` | 创建结构化 Cordis `Context`，预置 `locale`、`slots`、`configForms`，支持 LIFO 清理（`disposeSync`/`dispose`）、异步 `effect` 安装与竞态收尾、受 `Object.is` 保护的 `provide()` 清理函数、返回可调用 `.dispose()` 句柄的动态 `inject` 与 `assertClean()`。 |
+| `createTestSlotRegistry(options?)` | 结构化 `SlotRegistry`，支持 `priority`/`order` 排序、独立存放的 `registerFactory(options, component)`（含 `factory()` 与 `factorySize`）、延迟 `declareSlot`/`undeclareSlot`、稳定 `entries()` 引用与 `subscribe()`。 |
 | `createTestLocaleRuntime(options?)` | 结构化 `LocaleRuntime`，保持 `bind(ns)` 引用稳定，追踪 `revision`、`en` 回退与幂等清理。 |
 | `assertEightLocaleParity(dicts, options?)` | 校验 DSH 八语（`en zh ja de es fr pt ru`）键集合一致、非空字符串与 `{placeholder}` 占位符集合一致。 |
 | `createTestConfigForm(initial?, options?)` | 结构化 `ConfigForm<T>`，支持 `set`/`unset`/`mutate`、写入记录、只读/拒写切换与快照广播。 |
