@@ -21,6 +21,7 @@ DeepSeek Harness 插件的客户端构建产物 `client.js` 是浏览器 classic
 | `createTestContext`、`createTestSlotRegistry`、`createTestLocaleRuntime`、`createTestConfigForm(s)`、`createObservableSource` | 生产运行代码或宿主补丁；本包不进入插件 `index.js` 或 `client.js` |
 | `installDomEnvironment`、`createMemoryStorage`、`createTestPrimitives`、`createSlotElement`、`createDomRootManager` | 手写假 React hooks runner；副作用与订阅始终跑在真实 React 中 |
 | `assertEightLocaleParity`、`validateEightLocaleParity` 与 `extractPlaceholders` | 自动翻译、文案生成或 AST 静态扫描 |
+| `@miorin/dsh-plugin-test-kit/command-test` 的 `createCommandTest` 无头斜杠命令管线夹具 | 捆绑或声明 `@deepseek-ai/*` 依赖，或回退到测试包自身目录解析宿主模块 |
 
 ## 关键不变量
 
@@ -53,6 +54,12 @@ DeepSeek Harness 插件的客户端构建产物 `client.js` 是浏览器 classic
    `registerFactory` 接收 `(options, component)` 并在重复定义时抛错），
    `locale.register` 仍需显式通过 `ctx.effect` 释放。
    `installDomEnvironment` 通过属性描述符读写替换并恢复 `globalThis`（兼容 Node 22+ 只读 getter `navigator`）。
+6. **子路径命令夹具锚定消费项目**：`@miorin/dsh-plugin-test-kit/command-test` 仅从
+   `options.resolveFrom ?? process.env.DSH_COMMAND_TEST_ROOT ?? process.cwd()` 解析 `@deepseek-ai/dsh-client-commands`、
+   `@deepseek-ai/dsh-client-ui-commands`、
+   `@deepseek-ai/dsh-client-input-trigger` 及 React（不回退到 `import.meta.url`），
+   校验三者版本一致并通过各包 `window.__ModuleLoader__.load` 工厂加载，
+   捕获 `console.error` 诊断并在 `dispose()` 时断言队列已清空；其导出仅使用结构类型，不泄漏宿主或 React 类型声明。
 
 ## 成功标准
 
@@ -64,3 +71,4 @@ DeepSeek Harness 插件的客户端构建产物 `client.js` 是浏览器 classic
 | 动态注入与泄漏检查 | `createTestContext` 仅在必需服务就绪后执行 `ctx.inject` 回调，服务撤回时逆序清理内层副作用；`assertClean` 在仍有监听、插槽、文案或副作用残留时抛错。 |
 | 八语文案一致性 | `assertEightLocaleParity` 放行完整的八语对象，并针对缺语种、多语种、键集偏差、空串与 `{placeholder}` 不匹配分别给出诊断。 |
 | 类型声明独立可用 | `dist/*.d.ts` 中不包含 `@deepseek-ai/`、`from 'react'`、`from 'react-dom'` 或 `from 'jsdom'`。 |
+| 命令夹具锚定与诊断门禁 | `createCommandTest` 在无 DSH 客户端包目录报出清晰的 `Cannot load @deepseek-ai/dsh-client-commands` 错误，在匹配版本的客户端包下驱动 `edit`、`locale`/`setLocale`、`rows` 与 `execute`，并在存在未清理的 `errors` 诊断时于 `dispose()` 抛错。 |

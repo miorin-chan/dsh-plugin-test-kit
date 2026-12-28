@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { test } from 'node:test'
@@ -18,6 +18,8 @@ import {
   loadClientBundle,
   validateEightLocaleParity,
 } from '../dist/index.js'
+
+import { createCommandTest } from '../dist/command-test.js'
 
 const PKG_ROOT = fileURLToPath(new URL('..', import.meta.url))
 
@@ -616,5 +618,317 @@ test('published declarations in dist/ do not leak react, react-dom, jsdom, or @d
     assert.ok(!/(?:from|import\s*\()\s*['"]react-dom(?:\/|['"])/.test(code), `dist/${name} leaked react-dom`)
     assert.ok(!/(?:from|import\s*\()\s*['"]jsdom['"]/.test(code), `dist/${name} leaked jsdom`)
     assert.ok(!/\/\/\/\s*<reference\b/.test(raw), `dist/${name} leaked triple-slash reference directive`)
+  }
+})
+
+async function writeSyntheticPackage(
+  root: string,
+  name: string,
+  manifest: Record<string, unknown>,
+  files: Readonly<Record<string, string>>,
+): Promise<void> {
+  const dir = join(root, 'node_modules', ...name.split('/'))
+  await mkdir(dir, { recursive: true })
+  await writeFile(join(dir, 'package.json'), JSON.stringify(manifest), 'utf8')
+  for (const [relPath, content] of Object.entries(files)) {
+    const filePath = join(dir, relPath)
+    await mkdir(dirname(filePath), { recursive: true })
+    await writeFile(filePath, content, 'utf8')
+  }
+}
+
+async function createSyntheticCommandRoot(version = '1.2.3'): Promise<string> {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-test-kit-cmd-'))
+  await writeFile(join(root, 'package.json'), JSON.stringify({ name: 'synthetic-host', private: true }), 'utf8')
+  await writeSyntheticPackage(root, 'react', {
+    name: 'react',
+    version: '19.0.0',
+    exports: { '.': './index.cjs', './jsx-runtime': './jsx-runtime.cjs' },
+  }, {
+    'index.cjs': 'module.exports = {};\n',
+    'jsx-runtime.cjs': 'module.exports = {};\n',
+  })
+  await writeSyntheticPackage(root, '@deepseek-ai/dsh-client-commands', {
+    name: '@deepseek-ai/dsh-client-commands',
+    version,
+    exports: { './package.json': './package.json', './client': './client.cjs' },
+  }, {
+    'client.cjs': `
+      window.__ModuleLoader__.load({
+        factory(require) {
+          const { Service } = require('@deepseek-ai/cordis');
+          class CommandUi extends Service {
+            constructor(ctx) {
+              super(ctx, 'commandUi');
+              this.contributions = new Map();
+              this.decorations = new Map();
+            }
+            register(entry) {
+              this.contributions.set(entry.name, entry);
+              return () => { this.contributions.delete(entry.name); };
+            }
+            decorate(entry) {
+              this.decorations.set(entry.name, entry);
+              return () => { this.decorations.delete(entry.name); };
+            }
+          }
+          return { CommandUi, apply() {} };
+        },
+      });
+    `,
+  })
+  await writeSyntheticPackage(root, '@deepseek-ai/dsh-client-input-trigger', {
+    name: '@deepseek-ai/dsh-client-input-trigger',
+    version,
+    exports: { './package.json': './package.json', './client': './client.cjs' },
+  }, {
+    'client.cjs': `
+      window.__ModuleLoader__.load({
+        factory(require) {
+          const { createSnapshotStore } = require('@deepseek-ai/dsh-client-store');
+          const emptyMenu = () => ({ open: false, hit: null, generation: 0, groups: [], highlight: null });
+          class InputTriggerController {
+            constructor(deps) {
+              this.deps = deps;
+              this.menu = createSnapshotStore(emptyMenu());
+              this.generation = 0;
+            }
+            track(draft, caret, _guard, draftRev) {
+              if (!draft.startsWith('/')) {
+                this.menu.set(emptyMenu());
+                return;
+              }
+              const query = draft.slice(1, caret).trim();
+              const generation = ++this.generation;
+              const hit = { trigger: '/', query, quoted: false, position: 'leading', span: { start: 0, end: caret, draftRev } };
+              const sources = this.deps.roster.sources('/');
+              void Promise.all(sources.map(async src => {
+                const items = await src.candidates({ sessionId: this.deps.sessionId }, { query, position: 'leading', drilled: false, signal: new AbortController().signal });
+                return { source: src.name, showGroupTitle: src.showGroupTitle, status: 'ready', items };
+              })).then(groups => {
+                if (generation !== this.generation) return;
+                const first = groups.find(g => g.items.length > 0);
+                this.menu.set({
+                  open: Boolean(first),
+                  hit,
+                  generation,
+                  groups,
+                  highlight: first ? { source: first.source, index: 0 } : null,
+                });
+              });
+            }
+            toggleSource() {}
+            pick(source, index) {
+              const group = this.menu.getSnapshot().groups.find(g => g.source === source);
+              const item = group?.items[index];
+              const hit = this.menu.getSnapshot().hit;
+              const src = this.deps.roster.sources('/').find(s => s.name === source);
+              if (!item || !hit || !src) return;
+              const outcome = src.onPick({ candidate: item, session: { sessionId: this.deps.sessionId }, position: hit.position, via: 'menu', action: 'pick', span: hit.span });
+              if (outcome && outcome.claim) {
+                this.deps.actx.bail(this.deps.actx, 'slash/input-begin-command', { claim: outcome.claim, span: hit.span });
+              }
+            }
+            pickCrumb() {}
+            hover() {}
+            arbitrate() { return 'pass'; }
+            onSpace() { return false; }
+            async adjudicate(line, signal, envelope) {
+              for (const src of this.deps.roster.sources('/')) {
+                if (!src.matchEnter) continue;
+                const out = await src.matchEnter({ sessionId: this.deps.sessionId }, line, signal, envelope);
+                if (out !== undefined) return out;
+              }
+              return undefined;
+            }
+            async resolveClaim() { return undefined; }
+            dismiss() { this.menu.set(emptyMenu()); }
+            refreshOpenMenu() {}
+            dispose() { this.menu.set(emptyMenu()); }
+          }
+          class InputTriggerService {
+            constructor(ctx) {
+              this.ctx = ctx;
+              this.list = [];
+              this.controllers = new WeakMap();
+            }
+            registerSource(src) {
+              this.list.push(src);
+              return () => {
+                const idx = this.list.indexOf(src);
+                if (idx >= 0) this.list.splice(idx, 1);
+              };
+            }
+            sessionOf(actx) {
+              let ctrl = this.controllers.get(actx);
+              if (!ctrl) {
+                const binding = this.ctx.get('sessions').binding();
+                ctrl = new InputTriggerController({
+                  actx,
+                  sessionId: binding.sessionId,
+                  roster: {
+                    sources: trigger => this.list.filter(s => s.trigger === trigger),
+                    all: () => this.list,
+                  },
+                });
+                this.controllers.set(actx, ctrl);
+              }
+              return ctrl;
+            }
+          }
+          return { InputTriggerService, InputTriggerController };
+        },
+      });
+    `,
+  })
+  await writeSyntheticPackage(root, '@deepseek-ai/dsh-client-ui-commands', {
+    name: '@deepseek-ai/dsh-client-ui-commands',
+    version,
+    exports: { './package.json': './package.json', './client': './client.cjs' },
+  }, {
+    'client.cjs': `
+      window.__ModuleLoader__.load({
+        factory(require) {
+          require('react');
+          require('react/jsx-runtime');
+          require('@deepseek-ai/dsh-client-ui-primitives/client');
+          const { createSnapshotStore } = require('@deepseek-ai/dsh-client-store');
+          const { CommandUi } = require('@deepseek-ai/dsh-client-commands/client');
+          const closedPopup = () => ({
+            open: false, command: null, status: 'ready', options: [], search: '',
+            searchLabels: null, active: 0, submitting: false, confirming: null, acknowledged: false, error: null,
+          });
+          class CommandUiRuntime extends CommandUi {
+            constructor(ctx) {
+              super(ctx);
+              this.popups = new WeakMap();
+              ctx.effect(() => ctx.locale.register('synthetic-cmd', {
+                zh: { pingLabel: '探测', diagError: '诊断日志' },
+                en: { pingLabel: 'Ping', diagError: 'diagnostic log' },
+              }));
+              this.t = ctx.locale.bind('synthetic-cmd');
+              ctx.remote.$on('locale/change', () => {});
+              ctx.get('inputTriggers').registerSource({
+                trigger: '/',
+                name: 'commands',
+                candidates: async (_session, req) => {
+                  if (req.query === 'diag') console.error(this.t('diagError'));
+                  const listed = await ctx.remote.commands.list();
+                  return listed.value
+                    .filter(item => item.name.includes(req.query))
+                    .map(item => ({
+                      name: item.name,
+                      label: item.name === 'ping' ? this.t('pingLabel') : item.name,
+                      description: item.description,
+                      hint: item.input?.hint,
+                    }));
+                },
+                onPick: () => undefined,
+                matchEnter: async (session, line) => {
+                  const name = line.slice(1).split(/\\s+/)[0];
+                  const listed = await ctx.remote.commands.list();
+                  const hit = listed.value.find(item => item.name === name);
+                  if (!hit) return undefined;
+                  return {
+                    claim: {
+                      name: hit.name,
+                      token: '/' + hit.name + ' ',
+                      hint: hit.input?.hint,
+                      submit: async (args, _actx, attachments) => {
+                        const res = await ctx.remote.commands.execute(session.sessionId, '/' + hit.name + ' ' + args, attachments);
+                        return res.value?.result ?? { kind: 'error', text: 'unmatched' };
+                      },
+                    },
+                  };
+                },
+              });
+            }
+            dismiss() {}
+            popupFor(actx) {
+              let popup = this.popups.get(actx);
+              if (!popup) {
+                popup = {
+                  state: createSnapshotStore(closedPopup()),
+                  setSearch() {}, move() {}, highlight() {},
+                  async select() {}, acknowledge() {}, cancelConfirmation() {},
+                  async confirm() {}, dismiss() {}, retry() {}, dispose() {},
+                };
+                this.popups.set(actx, popup);
+              }
+              return popup;
+            }
+          }
+          return {
+            CommandUiRuntime,
+            apply(ctx) { new CommandUiRuntime(ctx); },
+          };
+        },
+      });
+    `,
+  })
+  return root
+}
+
+test('createCommandTest reports missing DSH client packages relative to resolveFrom', async () => {
+  const emptyDir = await mkdtemp(join(tmpdir(), 'dsh-test-kit-no-dsh-'))
+  try {
+    assert.throws(
+      () => createCommandTest({ resolveFrom: emptyDir }),
+      /Cannot load @deepseek-ai\/dsh-client-commands/,
+    )
+  } finally {
+    await rm(emptyDir, { recursive: true, force: true })
+  }
+})
+
+test('createCommandTest loads synthetic DSH client packages and enforces diagnostic checks on dispose', async () => {
+  const root = await createSyntheticCommandRoot('1.2.3')
+  try {
+    const app = createCommandTest({
+      resolveFrom: root,
+      locale: 'zh',
+      catalog: [
+        { name: 'ping', description: 'Check health', input: { hint: '<msg>' } },
+        { name: 'status', description: 'Show status' },
+      ],
+      execute: request => ({ kind: 'success', text: `ran:${request.line}` }),
+    })
+
+    assert.equal(app.version, '1.2.3')
+    assert.equal(app.locale.getLocale().active, 'zh')
+
+    await app.edit('/ping')
+    assert.deepEqual(app.rows(), [
+      {
+        name: 'ping',
+        label: '探测',
+        description: 'Check health',
+        hint: '<msg>',
+        source: 'commands',
+        index: 0,
+        highlighted: true,
+      },
+    ])
+
+    await app.setLocale('en')
+    assert.equal(app.locale.getLocale().active, 'en')
+    await app.edit('/ping')
+    assert.equal(app.rows()[0]?.label, 'Ping')
+
+    await app.edit('/ping hello')
+    const outcome = await app.adjudicate()
+    assert.ok(outcome && outcome !== 'handled' && 'claim' in outcome)
+    const execution = await outcome.claim.submit('hello', app.actx, [])
+    assert.deepEqual(execution, { kind: 'success', text: 'ran:/ping hello' })
+    assert.deepEqual(app.requests, [{ sessionId: 'session-1', line: '/ping hello', attachments: [] }])
+    assert.deepEqual(app.results, [{ kind: 'success', text: 'ran:/ping hello' }])
+
+    await app.edit('/diag')
+    assert.deepEqual(app.errors, [['diagnostic log']])
+    assert.throws(() => app.dispose(), /Unhandled DSH diagnostic/)
+    app.errors.splice(0)
+    app.dispose()
+  } finally {
+    await rm(root, { recursive: true, force: true })
   }
 })

@@ -15,6 +15,8 @@ pnpm add -D @miorin/dsh-plugin-test-kit
 `react`、`react-dom` 与 `jsdom` 均为可选 `peerDependencies`。
 纯宿主插件单测可直接导入 `createTestContext`、`createObservableSource`、
 `createMemoryStorage` 与 `assertEightLocaleParity`，无需安装 React 或 JSDOM。
+`@miorin/dsh-plugin-test-kit/command-test` 子路径按需从消费项目解析 `@deepseek-ai/dsh-client-commands`、
+`@deepseek-ai/dsh-client-ui-commands`、`@deepseek-ai/dsh-client-input-trigger` 与 React。
 
 ## 快速上手
 
@@ -77,6 +79,7 @@ test('设置开关更新 configForm 并在卸载时清理干净', async t => {
 | `createDomRootManager(options?)` | 在 JSDOM 中管理 `react-dom/client` 根节点，提供同步/异步 `mount`、`mountSlot` 与 `unmountAll`。 |
 | `createObservableSource(initial)` | 兼容 `useSyncExternalStore` 的可变快照源，使用 `Object.is` 去重。 |
 | `createMemoryStorage(initial?, options?)` | 内存版 `Storage`，支持读写故障注入与变更回调。 |
+| `createCommandTest(options?)`（`@miorin/dsh-plugin-test-kit/command-test`） | 无头斜杠命令测试夹具，按 `options.resolveFrom`、`DSH_COMMAND_TEST_ROOT` 或 `process.cwd()` 解析消费项目安装的 DSH 客户端命令包，无需 DSH 进程、DOM 或全局 `window`，并在 `dispose()` 时校验未处理诊断。 |
 
 ## 开发检查
 

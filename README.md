@@ -17,6 +17,9 @@ pnpm add -D @miorin/dsh-plugin-test-kit
 `react`, `react-dom`, and `jsdom` are optional peer dependencies.
 Host-only plugin tests can import `createTestContext`, `createObservableSource`, `createMemoryStorage`,
 and `assertEightLocaleParity` without installing DOM or React packages.
+The `@miorin/dsh-plugin-test-kit/command-test` subpath loads the consumer project's installed
+`@deepseek-ai/dsh-client-commands`, `@deepseek-ai/dsh-client-ui-commands`, `@deepseek-ai/dsh-client-input-trigger`,
+and React packages on demand.
 
 ## Quick Start
 
@@ -79,6 +82,7 @@ test('settings toggle updates configForm and cleans up on dispose', async t => {
 | `createDomRootManager(options?)` | Manages `react-dom/client` roots inside JSDOM with sync/async `mount`, `mountSlot`, and `unmountAll`. |
 | `createObservableSource(initial)` | Minimal `useSyncExternalStore`-compatible mutable source with `Object.is` deduping. |
 | `createMemoryStorage(initial?, options?)` | In-memory `Storage` with read/write fault injection and mutation callbacks. |
+| `createCommandTest(options?)` (`@miorin/dsh-plugin-test-kit/command-test`) | Headless slash-command harness resolving matching DSH client command packages from `options.resolveFrom`, `DSH_COMMAND_TEST_ROOT`, or `process.cwd()` without a DSH process, DOM, or global `window`; checks `errors` on `dispose()`. |
 
 ## Development
 
