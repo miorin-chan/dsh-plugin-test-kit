@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.2 - 2026-12-28
+
+- Add the `command-test` harness for command registrations and support slot factories and async effects.
+- Return disposers from `provide` and `inject` so tests can exercise service cleanup.
+
 ## 0.1.1 - 2026-12-26
 
 - Resolve `react`, `react/jsx-runtime`, and default UI primitives lazily in `loadClientBundle`
