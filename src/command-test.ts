@@ -598,14 +598,20 @@ export function createCommandTest(options: CommandTestOptions = {}): CommandTest
   }
 
   const services: Record<string, unknown> = { locale, sessions }
-  const ctx = {
+  const lifetime = new AbortController()
+  const ctx: Record<string, unknown> = {
     locale,
+    sessions,
     effect,
     on,
     remote,
+    fiber: { signal: lifetime.signal },
     plugin() {},
     inject() {},
-    provide: (name: string, value: unknown) => { services[name] = value },
+    provide: (name: string, value: unknown) => {
+      services[name] = value
+      ctx[name] = value
+    },
     get: (key: string) => services[key],
     events: { dispatch: () => [] },
   }
@@ -624,6 +630,7 @@ export function createCommandTest(options: CommandTestOptions = {}): CommandTest
     sessionOf: registry.sessionOf.bind(registry),
   }
   services.inputTriggers = inputTriggers
+  ctx.inputTriggers = inputTriggers
 
   // Register the real built-in command dictionary and CommandUiRuntime without mounting React slots.
   commands.apply(ctx)
@@ -704,6 +711,7 @@ export function createCommandTest(options: CommandTestOptions = {}): CommandTest
     },
     dispose() {
       disposed = true
+      lifetime.abort()
       for (const off of [...effects].reverse()) off()
       listeners.clear()
       assert.deepEqual(
