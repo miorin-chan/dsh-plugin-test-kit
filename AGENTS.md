@@ -21,4 +21,4 @@ Package-specific rules for `@miorin/dsh-plugin-test-kit`, supplementing the encl
 - Published declarations under `dist/*.d.ts` must not import or leak `@deepseek-ai/*`, `react`, `react-dom`,
   or `jsdom` ambient declarations.
 - Never replace real React hook execution with a fake hooks runner.
-- Run `npm run check` (`build`, `typecheck`, `test:unit`, and `build.mts --check`) and `npm pack --dry-run`.
+- Run `pnpm run check` (`build`, `typecheck`, `test:unit`, and `build.mts --check`) and `pnpm pack --dry-run`.

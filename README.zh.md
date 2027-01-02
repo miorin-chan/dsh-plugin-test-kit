@@ -85,6 +85,6 @@ test('设置开关更新 configForm 并在卸载时清理干净', async t => {
 
 ```sh
 pnpm install --frozen-lockfile --ignore-scripts
-npm run check
-npm pack --dry-run
+pnpm run check
+pnpm pack --dry-run
 ```

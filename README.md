@@ -88,6 +88,6 @@ test('settings toggle updates configForm and cleans up on dispose', async t => {
 
 ```sh
 pnpm install --frozen-lockfile --ignore-scripts
-npm run check
-npm pack --dry-run
+pnpm run check
+pnpm pack --dry-run
 ```
